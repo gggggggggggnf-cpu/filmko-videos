@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
       URL: ${{ inputs.url }}
       IN_URL: ${{ inputs.url }}
       PAR_TEST: ${{ inputs.parallel_test }}
@@ -59,6 +59,7 @@ jobs:
       SOURCES: ${{ inputs.sources }}
       REFERER: ${{ inputs.referer }}
       FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      GH_FLEET: ${{ secrets.GH_FLEET }}
       MIRROR_REPOS: ${{ secrets.MIRROR_REPOS }}
       OBJ_ENDPOINT: ${{ secrets.OBJ_ENDPOINT }}
       OBJ_BUCKET: ${{ secrets.OBJ_BUCKET }}
@@ -563,6 +564,8 @@ jobs:
             | openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/flk-pub.pem" \
                 -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
             | base64 -w0 > "$ID.key"
+          # key2: the same raw key sealed with SEAL_KEY (a repo secret) so publishing needs no Firestore read of secrets/enc
+          if [ -n "${SEAL_KEY:-}" ]; then printf '%s' "$K" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:SEAL_KEY -base64 -A > "$ID.key2" || rm -f "$ID.key2"; fi
 
 
           # ---- مرايا: نفس الملفات المشفرة على أماكن تانية (فشل أي مرآة لا يوقف العملية) ----
@@ -601,7 +604,7 @@ jobs:
             fi
           done
 
-            gh release create "$TAG" ./*.flk "./$ID.key" "./$ID.mirrors.json" --title "$VID" --notes "filmko video$([ "${DETACH:-0}" = 1 ] || [ "${PRIO:-0}" = 1 ] || [ "${RESUMED:-0}" = 1 ] && echo " prio")"
+            gh release create "$TAG" ./*.flk "./$ID.key" $([ -s "$ID.key2" ] && echo "./$ID.key2") "./$ID.mirrors.json" --title "$VID" --notes "filmko video$([ "${DETACH:-0}" = 1 ] || [ "${PRIO:-0}" = 1 ] || [ "${RESUMED:-0}" = 1 ] && echo " prio")"
             pjstatus fetch ok
             gh release delete "det-$VID" --cleanup-tag -y >/dev/null 2>&1 || true
             # لا نستنى جدولة GitHub (ممكن تتأخر لساعة): نشغّل النشر فورًا
