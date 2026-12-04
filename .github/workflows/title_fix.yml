@@ -1,0 +1,38 @@
+name: title fix
+run-name: title fix ${{ inputs.id }}
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: title id, required: true }
+      patch: { description: json patch for the sealed part, required: true }
+permissions:
+  contents: read
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      TID: ${{ inputs.id }}
+      PATCH: ${{ inputs.patch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start title_fix.yml
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: node tools/title_fix.mjs "$TID" "$PATCH"
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail title_fix.yml

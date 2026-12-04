@@ -1,0 +1,9 @@
+name = "filmko-cron"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+[triggers]
+crons = ["* * * * *", "*/5 * * * *"]
+# KV namespace STATE must be created in the existing account (free plan: 1000 writes/day, writes only on change)
+[[kv_namespaces]]
+binding = "STATE"
+id = "9dd03ddc6b5043afaa2f26c510c0af55"

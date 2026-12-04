@@ -1,0 +1,45 @@
+name: hosting probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start hosting_probe.yml
+      - name: who can deploy
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+        run: |
+          set -u
+          SA_EMAIL=$(printf '%s' "$FIREBASE_SA" | jq -r .client_email)
+          SA_KEY=$(printf '%s' "$FIREBASE_SA" | jq -r .private_key)
+          PROJ=$(printf '%s' "$FIREBASE_SA" | jq -r .project_id)
+          echo "sa=$SA_EMAIL project=$PROJ"
+          now=$(date +%s)
+          hdr=$(printf '{"alg":"RS256","typ":"JWT"}' | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+          pay=$(printf '{"iss":"%s","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/firebase","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' "$SA_EMAIL" "$now" "$((now+3600))" | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+          printf '%s' "$SA_KEY" > /tmp/k.pem
+          sig=$(printf '%s.%s' "$hdr" "$pay" | openssl dgst -sha256 -sign /tmp/k.pem | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+          rm -f /tmp/k.pem
+          TOK=$(curl -s -X POST https://oauth2.googleapis.com/token -d "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=$hdr.$pay.$sig" | jq -r .access_token)
+          [ -n "$TOK" ] && [ "$TOK" != null ] || { echo "no token"; exit 1; }
+          echo "--- sites"
+          curl -s -H "Authorization: Bearer $TOK" "https://firebasehosting.googleapis.com/v1beta1/projects/$PROJ/sites?pageSize=10" | jq -c '{sites: [.sites[]?.name], error: .error.message}' 2>/dev/null || true
+          echo "--- versions of filmko-main"
+          curl -s -H "Authorization: Bearer $TOK" "https://firebasehosting.googleapis.com/v1beta1/sites/filmko-main/versions?pageSize=3" | jq -c '{v: [.versions[]? | {name, status, createTime}], error: .error.message}' 2>/dev/null || true
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail hosting_probe.yml

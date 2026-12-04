@@ -1,0 +1,62 @@
+name: app release
+on:
+  workflow_dispatch:
+    inputs:
+      latestCode: { required: true }
+      latestName: { required: true }
+      minCode: { required: true }
+      apkUrl: { required: true }
+      apkSha256: { required: true }
+      apkSize: { required: true }
+      certSha256: { required: true }
+      notesAr: { required: true }
+      project2: { required: false, default: "" }
+      apkUrls: { required: false, default: "" }
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start app_release.yml
+      - name: write config/app
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          P2: ${{ inputs.project2 }}
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || { echo "no token"; exit 1; }
+          AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BODY=$(jq -n --arg c "${{ inputs.latestCode }}" --arg n "${{ inputs.latestName }}" \
+            --arg mc "${{ inputs.minCode }}" --arg u "${{ inputs.apkUrl }}" --arg h "${{ inputs.apkSha256 }}" \
+            --arg sz "${{ inputs.apkSize }}" --arg ct "${{ inputs.certSha256 }}" --arg nt "${{ inputs.notesAr }}" --arg at "$AT" \
+            --arg au "${{ inputs.apkUrls }}" '{
+            fields: ({
+              latestCode:{integerValue:$c}, latestName:{stringValue:$n}, minCode:{integerValue:$mc},
+              apkUrl:{stringValue:$u}, apkSha256:{stringValue:$h}, apkSize:{integerValue:$sz},
+              certSha256:{stringValue:$ct}, notesAr:{stringValue:$nt}, at:{timestampValue:$at}}
+            + (if ($au|length) > 0 then {apkUrls:{arrayValue:{values: ($au|split(",")|map({stringValue:.}))}}} else {} end))}')
+          MASK="updateMask.fieldPaths=latestCode&updateMask.fieldPaths=latestName&updateMask.fieldPaths=minCode&updateMask.fieldPaths=apkUrl&updateMask.fieldPaths=apkSha256&updateMask.fieldPaths=apkSize&updateMask.fieldPaths=certSha256&updateMask.fieldPaths=notesAr&updateMask.fieldPaths=at"
+          if [ -n "${{ inputs.apkUrls }}" ]; then MASK="$MASK&updateMask.fieldPaths=apkUrls"; fi
+          for PR in "$PJS_PROJECT" "$P2"; do
+            [ -n "$PR" ] || continue
+            code=$(curl -sS -o /tmp/o.json -w '%{http_code}' -X PATCH -H "Authorization: Bearer $_PJS_TOK" -H "Content-Type: application/json" \
+              "https://firestore.googleapis.com/v1/projects/$PR/databases/(default)/documents/config/app?$MASK" -d "$BODY")
+            echo "project $PR -> $code"
+            [ "$code" = 200 ] || { echo "failed on $PR"; head -c 300 /tmp/o.json; exit 1; }
+          done
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail app_release.yml

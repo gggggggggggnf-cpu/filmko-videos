@@ -1,0 +1,71 @@
+name: akwam guard
+run-name: akwam ${{ inputs.mode || 'auto' }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto = new items, old = backlog, name = by name"
+        required: false
+        default: "auto"
+      max:
+        description: "max new items this run"
+        required: false
+        default: "20"
+      force:
+        description: "1 = run even if the guard switch is off (for testing)"
+        required: false
+        default: "0"
+      ep_limit:
+        description: "test: only the first N episodes of a series"
+        required: false
+        default: ""
+      only_url:
+        description: "test: auto mode processes only this item url"
+        required: false
+        default: ""
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: akwam-${{ inputs.mode || 'auto' }}
+  cancel-in-progress: false
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      TMDB_KEY: ${{ secrets.TMDB_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SRC: akwam
+      MODE: ${{ inputs.mode || 'auto' }}
+      MAX_ITEMS: ${{ inputs.max || '20' }}
+      FORCE: ${{ inputs.force || '0' }}
+      ONLY_URL: ${{ inputs.only_url || '' }}
+      EP_LIMIT: ${{ inputs.ep_limit || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start akwam.yml
+      - name: run
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || { echo "no firestore token"; exit 1; }
+          export PJS_TOK="$_PJS_TOK" PJS_PROJECT="$PJS_PROJECT"
+          python3 tools/akwam.py
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail akwam.yml

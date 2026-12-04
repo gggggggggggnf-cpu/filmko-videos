@@ -1,0 +1,62 @@
+name: fleet build
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: branch to build
+        required: true
+        default: wip-app-parts
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        env:
+          K: ${{ secrets.BUILD_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$K" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git clone --depth 1 --branch "${{ inputs.ref }}" git@github.com:adelelhanafe51-design/filmko-source.git src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: build
+        working-directory: src
+        env:
+          KS_B64: ${{ secrets.KS_B64 }}
+          KS_PASS: ${{ secrets.KS_PASS }}
+          SEAL_KEY: ${{ secrets.SEAL_KEY }}
+        run: |
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          # توقيع بمفتاح الإصدار: المفتاح بيتكتب من السيكرت وقت البناء، ومفتاح الختم كذلك.
+          # من غير الجزء ده gradle بيوقّع بمفتاح الديباج والتطبيق ما يقدرش يحدّث نفسه.
+          printf '%s' "$KS_B64" | base64 -d > /tmp/ks.p12
+          printf '%s' "$SEAL_KEY" > /tmp/seal.key
+          ALIAS=$(keytool -list -keystore /tmp/ks.p12 -storetype PKCS12 -storepass "$KS_PASS" 2>/dev/null | grep -i "PrivateKeyEntry" | head -1 | cut -d, -f1)
+          echo "keystore alias: $ALIAS"
+          KEYSTORE_PATH=/tmp/ks.p12 KEYSTORE_PASSWORD="$KS_PASS" KEY_ALIAS="$ALIAS" KEY_PASSWORD="$KS_PASS" SEAL_KEY_FILE=/tmp/seal.key \
+            gradle assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m"
+      - name: pack
+        env:
+          PP: ${{ secrets.PACK_PASS }}
+        run: |
+          ls -la src/app/build/outputs/apk/release/
+          APK=$(ls src/app/build/outputs/apk/release/*.apk | head -1)
+          sha256sum "$APK"
+          CERT=$(keytool -printcert -jarfile "$APK" 2>/dev/null | grep "SHA256:" | head -1 | awk '{print $2}' | tr -d ':' | tr 'A-F' 'a-f')
+          echo "cert sha256: $CERT"
+          [ "$CERT" = "59b4ce7c7b5c230472888e229ec6eaf92e1a5ef60e6156b3a70d83458bdff117" ] || { echo "WRONG SIGNING KEY - refusing to publish"; exit 1; }
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:PP -in "$APK" -out apk.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-enc
+          path: apk.enc
+          retention-days: 1

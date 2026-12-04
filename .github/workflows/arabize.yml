@@ -1,0 +1,21 @@
+name: arabize
+run-name: arabize ${{ inputs.ids }}
+on:
+  workflow_dispatch:
+    inputs:
+      ids: { description: "space separated title ids (empty = all)", required: false }
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      IDS: ${{ inputs.ids }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: node tools/arabize.mjs $IDS

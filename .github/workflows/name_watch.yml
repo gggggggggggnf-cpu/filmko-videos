@@ -1,0 +1,50 @@
+name: name watch
+run-name: name watch
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: name-watch
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start name_watch.yml
+      - name: gate
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || { echo "no firestore token"; exit 1; }
+          D=$(curl -sS -H "Authorization: Bearer $_PJS_TOK" "https://firestore.googleapis.com/v1/projects/$PJS_PROJECT/databases/(default)/documents/config/akwam")
+          ST=$(echo "$D" | jq -r '.fields.nameState.stringValue // ""')
+          ON=$(echo "$D" | jq -r '.fields.nameOn.booleanValue // false')
+          RQ=$(echo "$D" | jq -r '.fields.nameReq.stringValue // ""')
+          echo "nameState=$ST nameOn=$ON hasReq=$([ -n "$RQ" ] && echo y || echo n)"
+          if [ "$ST" = "search" ] && [ -n "$RQ" ]; then
+            gh workflow run akwam.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=card && echo "dispatched TMDb card search"
+          fi
+          if [ "$ON" = "true" ] && [ -n "$RQ" ] && [ "$ST" = "queued" ]; then
+            gh workflow run akwam.yml -R "$GITHUB_REPOSITORY" --ref main -f mode=name && echo "dispatched by-name guard"
+          fi
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail name_watch.yml

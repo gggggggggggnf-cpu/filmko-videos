@@ -1,0 +1,113 @@
+name: encode-part
+run-name: encode-part ${{ inputs.tag || inputs.id }}
+# Second runner for fetch: encodes the 1080 quality in parallel with the small qualities (fetch.yml dispatches this
+# and collects the result from the temporary release part-<id>). The link is never passed as an input for queue jobs:
+# it is resolved from the sealed queue here, like in fetch.yml.
+on:
+  workflow_dispatch:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: video id
+        required: true
+      tag:
+        description: "opaque tag (hash of the id) - what shows in the run title"
+        required: false
+      url:
+        description: direct video link (empty when job_id is given)
+        required: false
+      job_id:
+        description: pqueue job id (optional)
+        required: false
+      item_id:
+        description: item id inside the pqueue job (optional)
+        required: false
+      sources:
+        description: extra mirror URLs, one per line (optional)
+        required: false
+      referer:
+        description: Referer header (optional)
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: encode-part-${{ inputs.id }}
+  cancel-in-progress: false
+jobs:
+  part:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      URL: ${{ inputs.url }}
+      VID: ${{ inputs.id }}
+      JOB_ID: ${{ inputs.job_id }}
+      ITEM_ID: ${{ inputs.item_id }}
+      SOURCES: ${{ inputs.sources }}
+      REFERER: ${{ inputs.referer }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start encode_part.yml
+      - name: encode 1080
+        shell: bash
+        run: |
+          set -euo pipefail
+          _mask() { while IFS= read -r _m; do [ -n "$_m" ] || continue; echo "::add-mask::$_m"; _h="$(printf '%s' "$_m" | sed -E 's#^[a-z]+://([^/:?]+).*#\1#')"; [ "$_h" != "$_m" ] && echo "::add-mask::$_h"; done; }
+          { printf '%s\n' "${URL:-}"; printf '%s\n' "${SOURCES:-}"; printf '%s\n' "${REFERER:-}"; } | _mask
+          printf '%s' "$VID" | grep -Eq '^[a-z0-9]+$' || { echo "bad id"; exit 1; }
+          if [ -z "$URL" ] && [ -n "$JOB_ID" ]; then
+            QL="$(node tools/queue_link.mjs "$JOB_ID" "${ITEM_ID:-$VID}")" || { echo "cannot read link"; exit 1; }
+            URL="$(printf '%s\n' "$QL" | sed -n 1p)"
+          fi
+          [ -n "$URL" ] || { echo "no url"; exit 1; }
+          printf '%s\n' "$URL" | _mask
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq ffmpeg aria2 >/dev/null
+          mkdir -p work; SRC=work/src.bin
+          . tools/dl.sh
+          # أكوام بيبعت صفحة والرابط المباشر جواها بيخلص بعد دقايق: كل runner بيجيب رابطه الطازج
+          # بنفسه وبيتأكد إن اللي نزل فيديو فعلاً قبل ما يشفّر. لو الصفحة رجّعت HTML بنعيد فوراً.
+          got=0
+          for attempt in 1 2 3; do
+            if dl_get_video "$SRC" "${REFERER:-}" "$URL" ${SOURCES:+"$SOURCES"}; then got=1; break; fi
+            echo "attempt $attempt: no playable video (HTML page instead of a file?), retrying with a fresh link"
+            sleep 5
+          done
+          [ "$got" = 1 ] || { echo "download failed: the source did not give a playable video file"; exit 1; }
+          vh() { ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$1" 2>/dev/null | head -n1 | tr -d '\r' || true; }
+          H="$(vh "$SRC")"
+          W="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$SRC" | head -n1 | tr -d '\r')"
+          DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC" | head -n1 | cut -d. -f1)"; DUR="${DUR:-0}"
+          [ "$DUR" -gt 0 ] || { echo "no duration"; exit 1; }
+          if [ "$W" -ge "$H" ]; then if [ "$W" -le 1920 ]; then VF="scale=-2:-2"; else VF="scale=1920:-2"; fi
+          else if [ "$H" -le 1080 ]; then VF="scale=-2:-2"; else VF="scale=-2:1080"; fi; fi
+          BR=$(( (1850000000 * 8 / DUR) - 160000 )); [ "$BR" -ge 300000 ] || BR=300000; [ "$BR" -le 8000000 ] || BR=8000000
+          OUT="work/$VID-1080.mp4"
+          echo "T_PART_ENCODE_START $(date -u +%H:%M:%S) ${W}x${H} dur=$DUR br=$BR"
+          ffmpeg -nostdin -loglevel error -y -i "$SRC" -vf "$VF" -c:v libx264 -preset veryfast -b:v "$BR" -maxrate "$BR" -bufsize "$((BR*2))" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "$OUT"
+          D="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT" | head -n1 | cut -d. -f1)"; D="${D:-0}"
+          [ $(( (D - DUR) * (D - DUR) * 2500 )) -le $(( DUR * DUR )) ] || { echo "duration mismatch $D vs $DUR"; exit 1; }
+          S="$(stat -c %s "$OUT")"; [ "$S" -le 2147483648 ] || { echo "still over 2GB"; exit 1; }
+          echo "T_PART_ENCODE_DONE $(date -u +%H:%M:%S) bytes=$S"
+          TAG="part-$VID"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" -t "$TAG" -n "temporary: parallel 1080 encode" >/dev/null
+          gh release upload "$TAG" "$OUT" --clobber
+          printf 'ok %s\n' "$S" > work/done.txt
+          gh release upload "$TAG" work/done.txt --clobber
+          echo "uploaded"
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail encode_part.yml

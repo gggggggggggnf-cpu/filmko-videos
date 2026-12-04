@@ -1,0 +1,62 @@
+name: fleet check
+run-name: fleet check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  chk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: check
+        run: |
+          set -u
+          node tools/gh_fleet.mjs > /tmp/f.txt 2>/dev/null || true
+          echo "enabled github rows: $(grep -c . /tmp/f.txt || true)"
+          while IFS='|' read -r fr ft; do
+            [ -n "$ft" ] || continue
+            echo "::add-mask::$ft"
+            u=$(curl -s -H "Authorization: Bearer $ft" https://api.github.com/user | jq -r '.login // "?"')
+            c1=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ft" https://api.github.com/user)
+            c2=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/workflows/encode_seg.yml")
+            c3=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/permissions")
+            rl=$(curl -s -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/runs?per_page=8" | jq -r '[.workflow_runs[]?|"\(.name):\(.status)/\(.conclusion)"]|join(",")')
+            echo "repo=$fr login=$u user=$c1 encode_seg=$c2 actions_perm=$c3 recent_runs=[$rl]"
+          done < /tmp/f.txt
+      - name: rows (no credentials)
+        run: |
+          cat > r.mjs <<'JS'
+          import { fsToken, fsClient, extRows } from './tools/fs.mjs';
+          const { token, project } = await fsToken(process.env.FIREBASE_SA);
+          const db = fsClient(token, project);
+          const doc = await db.getDoc('secrets/exttargets');
+          console.log('doc exists:', !!doc, 'fields:', Object.keys(doc?.fields || {}).join(','));
+          const note = [];
+          const rows = extRows(doc, process.env.SEAL_KEY, note);
+          console.log('decode:', note.join(' ; '));
+          console.log('rows:', rows.length);
+          for (const r of rows) console.log('row', JSON.stringify({provider: r.provider, name: r.name, on: r.on, base: String(r.base||'').replace(/^https?:\/\//,''), ncred: String(r.cred||'').split(',').filter(Boolean).length}));
+          JS
+          node r.mjs
+      - name: src_video items (no tokens)
+        run: |
+          cat > s.mjs <<'JS'
+          import { fsToken, fsClient, sealDec } from './tools/fs.mjs';
+          const { token, project } = await fsToken(process.env.FIREBASE_SA);
+          const db = fsClient(token, project);
+          for (const id of ['src_video', 'src_download', 'src_backup']) {
+            const d = await db.getDoc('secrets/' + id);
+            const sealed = d?.fields?._c?.stringValue;
+            let data = null, aadUsed = '';
+            if (sealed) for (const aad of ['secrets/' + id, id]) { try { data = sealDec(process.env.SEAL_KEY, aad, sealed); aadUsed = aad; break; } catch {} }
+            const items = Array.isArray(data?.items) ? data.items : [];
+            console.log('doc', id, 'exists', !!d, 'sealed', !!sealed, 'decoded', !!data, 'aad', aadUsed, 'items', items.length);
+            for (const it of items) { if (id==='src_video') { const tk=String(it.key||'').split(',')[0].trim(); const repo=String(it.extra&&it.extra.repo||''); const H={Authorization:'Bearer '+tk,Accept:'application/vnd.github+json'}; const g=async(u)=>{try{const r=await fetch('https://api.github.com'+u,{headers:H});return [r.status,await r.json().catch(()=>({}))]}catch(e){return [0,{}]}}; const [cu,ju]=await g('/user'); const [cr,jr]=await g('/repos/'+repo); const [cw]=await g('/repos/'+repo+'/actions/workflows/encode_seg.yml'); const [cf]=await g('/repos/'+repo+'/actions/workflows/fetch.yml'); console.log('check', JSON.stringify({name:it.name,enabled:it.enabled,user:cu,login:ju.login,repo:cr,private:jr.private,encode_seg:cw,fetch_yml:cf})); } } for (const it of items) console.log('item', id, JSON.stringify({ name: it.name, enabled: it.enabled, repo: it.extra && it.extra.repo, tokenLen: String(it.key || '').length }));
+          }
+          JS
+          node s.mjs
