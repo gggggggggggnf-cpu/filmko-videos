@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
       ID: ${{ inputs.id }}
       TITLE_ID: ${{ inputs.title_id }}
       DOC_PATH: ${{ inputs.doc_path }}
@@ -45,9 +45,10 @@ jobs:
       EXT_TARGETS: ${{ secrets.EXT_TARGETS }}
       # gitlab answers 401 to a client with no token: it was the app's first source for every quality,
       # so every play paid a failed request before falling through. Retired without rewriting the secret.
-      EXT_DROP: gitlab,mediafire
+      EXT_DROP: gitlab,mediafire,hf
       # telegram is not in the EXT_TARGETS secret: the two bots and the chat are appended here
-      EXT_EXTRA: telegram|telegram|${{ secrets.TG_BOT_TOKEN }},${{ secrets.TG_BOT_TOKEN_2 }}|${{ secrets.TG_CHAT_ID }}
+      EXT_EXTRA: |
+        telegram|telegram|${{ secrets.TG_BOT_TOKEN }},${{ secrets.TG_BOT_TOKEN_2 }}|${{ secrets.TG_CHAT_ID }}
       FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
       SEAL_KEY: ${{ secrets.SEAL_KEY }}
       TMDB_KEY: ${{ secrets.TMDB_KEY }}
@@ -78,7 +79,7 @@ jobs:
           . tools/selfheal.sh
           selfheal_on_fail publish_ext.yml
       - name: title audit (hide any published work without full TMDb data from the UI, never deletes)
-        if: always()
+        if: ${{ false }}
         continue-on-error: true
         env:
           HIDE: "1"
@@ -86,7 +87,11 @@ jobs:
       - name: host posters on our Firebase Hosting (serialized, idempotent)
         if: always()
         continue-on-error: true
-        run: gh workflow run poster_host.yml -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+        run: gh workflow run poster_host.yml -R "$GITHUB_REPOSITORY" -f id="${{ inputs.title_id }}" >/dev/null 2>&1 || true
+      - name: static catalog for the app fallback (one work, few reads)
+        if: always()
+        continue-on-error: true
+        run: gh workflow run catalog.yml -R "$GITHUB_REPOSITORY" -f mode=one -f title_id="${{ inputs.title_id }}" -f work_id="${{ inputs.id }}" >/dev/null 2>&1 || true
       - name: wake ext-watch (starts any publish deferred by the concurrency cap)
         if: always()
         run: gh workflow run ext_watch.yml -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
