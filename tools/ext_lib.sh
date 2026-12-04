@@ -127,7 +127,7 @@ tg_doc() { # bot_token chat_id file name -> file_id on stdout
   for try in $(seq 1 "$maxtry"); do
     now="$(date +%s)"
     if [ "$_TG_WIN_T0" = 0 ] || [ $((now - _TG_WIN_T0)) -ge 60 ]; then _TG_WIN_T0="$now"; _TG_WIN_N=0; fi
-    if [ "$_TG_WIN_N" -ge 18 ]; then
+    if [ "$_TG_WIN_N" -ge "${TG_WIN_MAX:-18}" ]; then
       sleep $(( 61 - (now - _TG_WIN_T0) )); _TG_WIN_T0="$(date +%s)"; _TG_WIN_N=0
     fi
     _TG_WIN_N=$((_TG_WIN_N + 1))
@@ -355,12 +355,16 @@ PY
       local -a parts=("$tmpd"/p.*)
       local total="${#parts[@]}" b idx pn
       mkdir -p "$tmpd/r"
-      for ((b = 0; b < nb && b < total; b++)); do
+      # N concurrent upload streams (TG_STREAMS, default 4) even with one bot: the 17 minute per film was one sequential
+      # stream (each part waits for the previous); the per-bot 20/min bucket is shared by dividing the window cap
+      local ns="${TG_STREAMS:-32}"; [ "$ns" -ge "$nb" ] || ns="$nb"; [ "$ns" -le "$total" ] || ns="$total"
+      export TG_WIN_MAX=$(( 18 * nb / ns )); [ "$TG_WIN_MAX" -ge 1 ] || TG_WIN_MAX=1
+      for ((b = 0; b < ns; b++)); do
         (
-          for ((idx = b; idx < total; idx += nb)); do
+          for ((idx = b; idx < total; idx += ns)); do
             pn="$(basename "$f").p$(printf '%03d' "$idx")"
-            fid="$(TG_TRIES=6 tg_doc "${toks[$b]}" "$base" "${parts[$idx]}" "$pn")" || break
-            printf '%s' "$fid" > "$tmpd/r/$idx.fid"; printf '%s' "$b" > "$tmpd/r/$idx.bot"
+            fid="$(TG_TRIES=6 tg_doc "${toks[$((b % nb))]}" "$base" "${parts[$idx]}" "$pn")" || break
+            printf '%s' "$fid" > "$tmpd/r/$idx.fid"; printf '%s' "$((b % nb))" > "$tmpd/r/$idx.bot"
           done
         ) &
       done
