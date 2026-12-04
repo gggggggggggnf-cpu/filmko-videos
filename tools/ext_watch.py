@@ -32,31 +32,68 @@ def ids_of(doc):
         m = RX.search(s)
         if m: found.add(m.group(1))
     return found
+_RD = [t for t in (os.environ.get("GH_RD1", ""), os.environ.get("GH_RD2", "")) if t]
+_RDN = [0]
 def gh(*a):
+    # reads (release/run/api GET) go round-robin over the read-only tokens of the other accounts; writes and fallbacks use GH_TOKEN
+    if _RD and len(a) >= 2 and (a[0], a[1]) in (("release", "view"), ("release", "list"), ("run", "list"), ("run", "view"), ("release", "download")) :
+        _RDN[0] += 1
+        env = dict(os.environ, GH_TOKEN=_RD[_RDN[0] % len(_RD)])
+        r = subprocess.run(["gh", *a], capture_output=True, text=True, env=env)
+        if r.returncode == 0 or "rate limit" not in (r.stderr or "").lower():
+            return r
     return subprocess.run(["gh", *a], capture_output=True, text=True)
 def main():
     t, pid = sa_token()
     base = f"https://firestore.googleapis.com/v1/projects/{pid}/databases/(default)/documents"
     server_items = set()  # server-owned jobs: no app 'first chance' wait
     work = {}  # id -> (title_id, doc_path or "")
-    title_ids = []
-    for td in docs(base + "/titles", t):
-        tid = td["name"].split("/")[-1]
-        title_ids.append(tid)
-        for i in ids_of(td): work.setdefault(i, (tid, ""))
-        for ed in docs(base + f"/titles/{tid}/episodes", t):
-            for i in ids_of(ed): work.setdefault(i, (tid, f"titles/{tid}/episodes/" + ed["name"].split("/")[-1]))
-    # works the guards take by themselves (akwam etc.): no queue job and no app job owns them, and their
-    # sealed title doc carries no plain id, so the readiness signal is the encrypted release v-<title id>
-    # the fetch job just created. Without this a guard's download never reaches the app.
-    for tid in title_ids:
-        if tid in work: continue
-        if gh("release", "view", f"v-{tid}", "-R", REPO, "--json", "createdAt").returncode == 0:
-            work[tid] = (tid, "")
-            server_items.add(tid)
+    # Firestore reads are a daily quota: look only at works that have a release on GitHub (free to list). No release, no reads.
+    try: _rl = json.loads(gh("release", "list", "-R", REPO, "-L", "200", "--json", "tagName").stdout or "[]")
+    except Exception: _rl = []
+    ids = {r["tagName"][2:] for r in _rl if r.get("tagName", "").startswith("v-")}
+    _EPRX = re.compile(r"^(ak[a-z0-9]{10})(s[0-9]{2}e[0-9]{3})$"); _FILM = re.compile(r"^ak[a-z0-9]{10}$")
+    other = sorted(i for i in ids if not _EPRX.match(i) and not _FILM.match(i))
+    if other:
+      try:
+        for td in docs(base + "/titles", t):
+            tid = td["name"].split("/")[-1]
+            for i in ids_of(td): work.setdefault(i, (tid, ""))
+            if tid.startswith("ak"): continue
+            for ed in docs(base + f"/titles/{tid}/episodes", t):
+                for i in ids_of(ed): work.setdefault(i, (tid, f"titles/{tid}/episodes/" + ed["name"].split("/")[-1]))
+      except Exception as e: print("titles scan skipped (quota?):", e)
+    try:
+        _api = json.loads(gh("api", f"repos/{REPO}/releases?per_page=100", "--jq", "[.[]|{t:.tag_name,a:[.assets[].name]}]").stdout or "[]")
+    except Exception: _api = []
+    if not isinstance(_api, list): print("releases api unexpected:", str(_api)[:120]); _api = []
+    _ASSETS = {x["t"]: x["a"] for x in _api if isinstance(x, dict)}; _TAGS = set(_ASSETS) | {r.get("tagName", "") for r in _rl}
+    print('releases v-*:', len(ids), 'episodes:', sum(1 for x in ids if _EPRX.match(x)), 'films:', sum(1 for x in ids if _FILM.match(x)))
+    for i in sorted(ids):
+        if i in work: continue
+        if _FILM.match(i):
+            try: fs(base + "/titles/" + i, t)
+            except Exception as _e:
+                # قراءة واقفة (429): فيلم من الحارس عدّى بوابة TMDb وقت الإنشاء (release pg-<id>) يتنشر من غير قراءة
+                if "429" in str(_e) and ("pg-" + i) in _TAGS:
+                    print(i, "write-only publish (pregated)")
+                else: continue
+            work[i] = (i, ""); server_items.add(i)
+        elif _EPRX.match(i):
+            try: f = fs(base + "/pjstatus/" + i, t).get("fields", {})
+            except Exception as _e:
+                if "429" in str(_e) and any(a.endswith(".key2") for a in _ASSETS.get("v-" + i, [])):
+                    f = {"stage": {"stringValue": "fetch"}, "state": {"stringValue": "ok"}}
+                else: continue
+            if f.get("stage", {}).get("stringValue") == "fetch" and f.get("state", {}).get("stringValue") == "ok":
+                m = _EPRX.match(i); work.setdefault(i, (m.group(1), "titles/%s/episodes/%s" % (m.group(1), m.group(2)))); server_items.add(i)
     # server-owned queue jobs: fetch finished ok -> publish even if no phone linked the title (phone-independent)
     try:
-        for pd in docs(base + "/pjstatus", t):
+        _pds = []
+        for _i in other:
+            try: _pds.append(fs(base + "/pjstatus/" + _i, t))
+            except Exception: pass
+        for pd in _pds:
             f = pd.get("fields", {}); item = pd["name"].split("/")[-1]
             if f.get("stage", {}).get("stringValue") != "fetch" or f.get("state", {}).get("stringValue") != "ok": continue
             jid = f.get("jobId", {}).get("stringValue", "")
@@ -86,6 +123,7 @@ def main():
         for job in jobs:
             tid = job.get("titleId", "")
             if not tid or not job.get("auto") or job.get("metaState") != "done": continue
+            if not any(it.get("id", "") in ids for it in job.get("items", [])): continue
             try: fs(base + "/titles/" + tid, t)
             except Exception: continue
             for it in job.get("items", []):
@@ -108,10 +146,14 @@ def main():
     except Exception as e:
         print("app-jobs scan skipped (hub/pjobs):", e)
     print("candidates:", sorted(work))
-    runs = json.loads(gh("run", "list", "-R", REPO, "-w", "publish_ext.yml", "-L", "100", "--json", "displayTitle,status,conclusion").stdout or "[]")
-    PUB_CAP = 2  # max concurrent publish-ext runs (queued+running) so they never take all jobs slots
+    runs = json.loads(gh("run", "list", "-R", REPO, "-w", "publish_ext.yml", "-L", "100", "--json", "displayTitle,status,conclusion,createdAt").stdout or "[]")
+    PUB_CAP = 6  # max concurrent publish-ext runs (queued+running) so they never take all jobs slots
     ready = []
-    active = sum(1 for r in runs if r["status"] in ("queued", "in_progress", "waiting", "pending"))
+    _live = [r for r in runs if r["status"] in ("queued", "in_progress", "waiting", "pending")]
+    _EP = re.compile(r"\bak[0-9a-f]+s\d+e\d+\b")
+    active_ep = sum(1 for r in _live if _EP.search(r.get("displayTitle", "")))   # series episodes: their own reserved slots
+    active = len(_live) - active_ep                                                # big films
+    EP_CAP = 6
     for vid, (tid, path) in sorted(work.items()):
         rel = gh("release", "view", f"v-{vid}", "-R", REPO, "--json", "publishedAt,createdAt,body")
         if rel.returncode != 0: print(vid, "skip: release gone"); continue
@@ -121,15 +163,18 @@ def main():
         if age < MIN_AGE_MIN and vid not in server_items: print(vid, f"skip: release {age:.0f} min old (< {MIN_AGE_MIN})"); continue
         mine = [r for r in runs if vid in r.get("displayTitle", "")]
         if any(r["status"] in ("queued", "in_progress", "waiting", "pending") for r in mine): print(vid, "skip: run in progress"); continue
-        if sum(1 for r in mine if r.get("conclusion") == "failure") >= 3: print(vid, "skip: 3 failed runs, needs a human"); continue
+        if sum(1 for r in mine if r.get("conclusion") == "failure" and (time.time() - __import__("calendar").timegm(time.strptime(r.get("createdAt", "1970-01-01T00:00:00Z"), "%Y-%m-%dT%H:%M:%SZ"))) < 7200) >= 3: print(vid, "skip: 3 failed runs in the last 2h, retried automatically later"); continue
         cmd = ["workflow", "run", "publish_ext.yml", "-R", REPO, "-f", f"id={vid}", "-f", f"title_id={tid}", "-f", "dry_run=false", "-f", "min_copies=1"]
         if path: cmd += ["-f", f"doc_path={path}"]
         ready.append((-1 if "prio" in (json.loads(rel.stdout).get("body") or "") else (1 if path else (0 if age < 300 else 2)), age, vid, cmd))
     # tier 0: freshly merged films (release < 300 min old, e.g. detached films), tier 1: series episodes, tier 2: the rest; FIFO inside a tier; only PUB_CAP publishes run at once
-    for _p, _a, vid, cmd in sorted(ready, key=lambda x: (x[0], x[1] if x[0] == 0 else -x[1])):
-        if active >= PUB_CAP: print(vid, f"deferred: {active} publish-ext already active (cap {PUB_CAP})"); continue
+    for _p, _a, vid, cmd in sorted(ready, key=lambda x: (x[0], 0 if x[0] == 1 else (x[1] if x[0] == 0 else -x[1]), x[2] if x[0] == 1 else "")):
+        is_ep = "doc_path=" in " ".join(cmd)
+        if is_ep and active_ep >= EP_CAP: print(vid, f"deferred: {active_ep} episode publishes active (episode cap {EP_CAP})"); continue
+        if not is_ep and active >= PUB_CAP: print(vid, f"deferred: {active} film publishes active (cap {PUB_CAP})"); continue
         if DRY: print(vid, "DRY would dispatch:", " ".join(cmd[3:])); continue
-        active += 1
+        if is_ep: active_ep += 1
+        else: active += 1
         r = gh(*cmd); print(vid, "dispatched" if r.returncode == 0 else "dispatch failed: " + r.stderr[:200])
 def sweep_orphans():
     """temporary part-<id> releases (parallel slices) are deleted by fetch right after use; drop any left > 3h (failed run)"""
