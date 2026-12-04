@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
       URL: ${{ inputs.url }}
       VID: ${{ inputs.id }}
       IDX: ${{ inputs.idx }}
@@ -98,7 +98,7 @@ jobs:
           for q in $QUALS; do
             FC="$FC;[s$i]$(sf "$q")[v$i]"
             if [ "$q" = 1080 ] && [ -n "$BR1080" ]; then RC=(-b:v "$BR1080" -maxrate "$BR1080" -bufsize "$((BR1080*2))"); else RC=(-crf 23); fi
-            ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset veryfast "${RC[@]}" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/seg-$q-$IDX.mp4")
+            ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset superfast "${RC[@]}" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/seg-$q-$IDX.mp4")
             i=$((i+1))
           done
           TIME=(-ss "$START"); [ "$LEN" -gt 0 ] && TIME+=(-t "$LEN")
