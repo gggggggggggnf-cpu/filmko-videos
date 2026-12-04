@@ -1,0 +1,19 @@
+name: worker deploy
+on:
+  workflow_dispatch:
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: deploy worker
+        working-directory: worker-cron
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          # the token can deploy but cannot read account memberships, which is the lookup wrangler does
+          # when no account is pinned. Pinning it skips that call, so the deploy never depends on it.
+          CLOUDFLARE_ACCOUNT_ID: 03f0c72aa6bcf6f094357d84e6429953
+        run: |
+          set -euo pipefail
+          npx --yes wrangler@3 deploy 2>&1 | sed 's/[A-Za-z0-9_-]\{30,\}/[redacted]/g' | tail -20

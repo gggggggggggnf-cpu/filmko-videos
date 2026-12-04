@@ -1,0 +1,51 @@
+name: ext-watch
+on:
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: print only, dispatch nothing
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: ext-watch
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start ext_watch.yml
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python3 -c "import jwt, cryptography" 2>/dev/null || python3 -m pip install --quiet pyjwt cryptography
+      - run: python3 tools/ext_watch.py ${{ inputs.dry && '--dry' || '' }}
+      - name: refill (keep 6 films in flight; one start as soon as a slot frees)
+        if: always()
+        continue-on-error: true
+        run: bash tools/refill.sh
+      - name: watchdog (make silent stalls visible in pjstatus)
+        if: always()
+        run: python3 tools/watchdog.py || echo "watchdog failed (ignored)"
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail ext_watch.yml

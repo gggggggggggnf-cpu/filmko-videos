@@ -1,0 +1,17 @@
+name: hosting redirect
+on:
+  workflow_dispatch:
+    inputs:
+      dest: { required: true }
+      mode: { required: false, default: hosting_redirect }
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: redirect
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          DEST: ${{ inputs.dest }}
+        run: python3 tools/${{ inputs.mode }}.py

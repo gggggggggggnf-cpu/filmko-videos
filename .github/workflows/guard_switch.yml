@@ -1,0 +1,57 @@
+name: guard switch
+run-name: guard switch auto=${{ inputs.autoOn }} old=${{ inputs.oldOn }} name=${{ inputs.nameOn }}
+on:
+  workflow_dispatch:
+    inputs:
+      autoOn: { required: false, default: "1" }
+      oldOn: { required: false, default: "0" }
+      nameOn: { required: false, default: "1" }
+jobs:
+  set:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start guard_switch.yml
+      - name: write config/akwam switches
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          V_ON: ${{ inputs.autoOn }}
+          V_OLD: ${{ inputs.oldOn }}
+          V_NAME: ${{ inputs.nameOn }}
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || { echo "no token"; exit 1; }
+          b() { [ "$1" = "1" ] && printf true || printf false; }
+          BODY=$(jq -n --argjson on "$(b "$V_ON")" --argjson old "$(b "$V_OLD")" --argjson nm "$(b "$V_NAME")" \
+            '{fields:{on:{booleanValue:$on},oldOn:{booleanValue:$old},nameOn:{booleanValue:$nm}}}')
+          MASK="updateMask.fieldPaths=on&updateMask.fieldPaths=oldOn&updateMask.fieldPaths=nameOn"
+          URL="https://firestore.googleapis.com/v1/projects/$PJS_PROJECT/databases/(default)/documents/config/akwam"
+          code=$(curl -sS -o /tmp/o.json -w '%{http_code}' -X PATCH -H "Authorization: Bearer $_PJS_TOK" \
+            -H "Content-Type: application/json" "$URL?$MASK" -d "$BODY")
+          echo "patch -> $code"
+          if [ "$code" != 200 ]; then
+            code=$(curl -sS -o /tmp/o.json -w '%{http_code}' -X POST -H "Authorization: Bearer $_PJS_TOK" \
+              -H "Content-Type: application/json" \
+              "https://firestore.googleapis.com/v1/projects/$PJS_PROJECT/databases/(default)/documents/config?documentId=akwam" \
+              -d "$(jq -c --argjson on "$(b "$V_ON")" --argjson old "$(b "$V_OLD")" --argjson nm "$(b "$V_NAME")" \
+                '{fields:{on:{booleanValue:$on},oldOn:{booleanValue:$old},nameOn:{booleanValue:$nm},url1:{stringValue:"https://akwam.ss"},url2:{stringValue:"https://akwam.ss"},url3:{stringValue:"https://akwam.ss"},s_am:{booleanValue:true},s_fm:{booleanValue:true},s_as:{booleanValue:true},s_fs:{booleanValue:true},oldPages:{stringValue:"{}"}}}')")
+            echo "create -> $code"
+            [ "$code" = 200 ] || { head -c 300 /tmp/o.json; exit 1; }
+          fi
+          jq -c '.fields | {on,oldOn,nameOn}' /tmp/o.json
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail guard_switch.yml

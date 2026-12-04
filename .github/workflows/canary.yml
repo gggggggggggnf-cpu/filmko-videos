@@ -1,0 +1,62 @@
+name: canary
+run-name: canary source probe
+# فحص دوري خفيف للمصدر: بيجرّب يستخرج رابط مباشر من عمل معروف.
+# لو المصدر غيّر شكله أو دومينه، ده أول حاجة بتمسكه — قبل ما أي فيلم يتحرق.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: canary
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start canary.yml
+      - name: probe the source
+        run: |
+          set -u
+          sudo apt-get update -qq >/dev/null 2>&1 || true
+          sudo apt-get install -y -qq aria2 ffmpeg >/dev/null 2>&1 || true
+          . tools/dl.sh
+          . tools/pjstatus.sh
+          export ID=canary
+          fail=0; ok=0; detail=""
+          while IFS= read -r u; do
+            [ -n "$u" ] || continue
+            d="$(src_direct "$u" "")"
+            if [ -n "$d" ]; then
+              ok=$((ok+1)); echo "canary ok: $(printf '%s' "$u" | cut -c1-70) -> $(printf '%s' "$d" | cut -c1-80)"
+            else
+              fail=$((fail+1)); detail="${detail}${u} "
+              echo "canary FAIL: $(printf '%s' "$u" | cut -c1-70) :: ${AKWAM_SHAPE}"
+            fi
+          done < <(jq -r '.probe[]?' tools/sources.json)
+          echo "canary: ok=$ok fail=$fail shape=${AKWAM_SHAPE:-none}"
+          [ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '**canary:** ok=%s fail=%s %s\n' "$ok" "$fail" "${AKWAM_SHAPE:-}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$fail" -gt 0 ]; then
+            pjstatus canary failed source_changed "المصدر غيّر شكله أو لينكاته: $detail"
+            exit 1
+          fi
+          pjstatus canary ok source_ok "المصدر زي ما هو${AKWAM_SHAPE:+ — $AKWAM_SHAPE}"
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail canary.yml

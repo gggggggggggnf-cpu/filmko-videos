@@ -1,0 +1,41 @@
+name: sweep
+run-name: sweep leftovers
+on:
+  workflow_dispatch:
+    inputs:
+      manual:
+        description: JSON list of items deleted by hand to record in the log
+        required: false
+        default: ''
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: sweep
+  cancel-in-progress: false
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      GH_MAIN_TOKEN: ${{ secrets.SWEEP_TOKEN || github.token }}
+      MAIN_REPO: ${{ github.repository }}
+      MANUAL: ${{ inputs.manual }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: sweep
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || true
+          export FS_TOKEN="${_PJS_TOK:-}" FS_PROJECT="${PJS_PROJECT:-}"
+          [ -n "$FS_TOKEN" ] && echo "::add-mask::$FS_TOKEN"
+          node tools/gh_fleet.mjs > /tmp/f.txt 2>/dev/null || true
+          while IFS='|' read -r _ t; do [ -n "$t" ] && echo "::add-mask::$t"; done < /tmp/f.txt
+          python3 tools/sweep.py < /tmp/f.txt
+      - name: keep the log (permanent, in git)
+        run: |
+          git config user.name filmko; git config user.email f@f
+          git add sweep; git diff --cached --quiet || { git commit -qm "sweep log"; git pull -q --rebase origin main || true; git push -q origin HEAD:main; }

@@ -1,0 +1,25 @@
+name: poster host
+run-name: poster host ${{ inputs.id }}
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: "title id (empty = all published)", required: false, default: "" }
+permissions:
+  contents: read
+concurrency:
+  group: poster-host
+  cancel-in-progress: false
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: node tools/poster_host.mjs fetch "${{ inputs.id }}"
+      - run: python3 tools/poster_host.py
+      - run: node tools/poster_host.mjs apply "${{ inputs.id }}"
