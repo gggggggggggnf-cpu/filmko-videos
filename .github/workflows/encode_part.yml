@@ -5,7 +5,6 @@ run-name: encode-part ${{ inputs.tag || inputs.id }}
 # it is resolved from the sealed queue here, like in fetch.yml.
 on:
   workflow_dispatch:
-  workflow_dispatch:
     inputs:
       id:
         description: video id
