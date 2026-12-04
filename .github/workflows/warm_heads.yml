@@ -1,0 +1,20 @@
+name: warm heads
+run-name: warm heads ${{ inputs.ids }}
+on:
+  workflow_dispatch:
+    inputs:
+      ids: { description: "space separated ids (empty = all)", required: false }
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      IDS: ${{ inputs.ids }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: node tools/warm_heads.mjs $IDS

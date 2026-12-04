@@ -1,0 +1,44 @@
+{
+  "_comment": "إعدادات المصدر: تتعدل من غير نشر كود. الدومينات والأنماط كلها هنا.",
+  "referer": "https://akwam.ss/",
+  "domains": [
+    "akwam.ss",
+    "akwam.to",
+    "akwam.cx",
+    "akwam.tv",
+    "akwam.cyou",
+    "akwam.ws"
+  ],
+  "media_hosts": [
+    "dl365s.com",
+    "dl3.",
+    "dl."
+  ],
+  "media_exts": [
+    "mp4",
+    "mkv",
+    "m4v",
+    "webm"
+  ],
+  "probe": [
+    "https://akwam.ss/download/181195/11421/%D8%A7%D9%84%D9%82%D8%B5%D8%B5",
+    "https://akwam.ss/movie/11421/%D8%A7%D9%84%D9%82%D8%B5%D8%B5"
+  ],
+  "adapters": [
+    {
+      "id": "akwam",
+      "hosts": [
+        "akwam."
+      ],
+      "module": "adapters.akwam"
+    },
+    {
+      "id": "generic",
+      "hosts": [
+        "*"
+      ],
+      "module": "adapters.generic"
+    }
+  ],
+  "series_enabled": true
+}

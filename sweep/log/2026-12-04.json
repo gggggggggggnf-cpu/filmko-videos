@@ -1,0 +1,36 @@
+{
+ "day": "2026-12-04",
+ "at": "2026-12-04T04:43:01.233402+00:00",
+ "deleted": [
+  {
+   "repo": "aaaaaaaaaaaaaana-tech/filmko-jobs",
+   "name": "v-ak939316fa79",
+   "size": 1770726362,
+   "type": "release",
+   "why": "يتيم بلا عمل (مسح يدوي بموافقتك)"
+  },
+  {
+   "repo": "aaaaaaaaaaaaaana-tech/filmko-jobs",
+   "name": "v-ak38494d7a47",
+   "size": 1310172451,
+   "type": "release",
+   "why": "يتيم بلا عمل (مسح يدوي بموافقتك)"
+  },
+  {
+   "repo": "mostafaahmed-gif/filmko-slices",
+   "name": "part-tstwings1927d",
+   "size": 980994313,
+   "type": "release",
+   "why": "بقايا اختبار (مسح يدوي بموافقتك)"
+  },
+  {
+   "repo": "mostafaahmed-gif/filmko-slices",
+   "name": "part-tstwings1927e",
+   "size": 980959573,
+   "type": "release",
+   "why": "بقايا اختبار (مسح يدوي بموافقتك)"
+  }
+ ],
+ "deferred": [],
+ "freed_bytes": 5042852699
+}

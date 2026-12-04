@@ -1,0 +1,42 @@
+name: fs patch
+on:
+  workflow_dispatch:
+    inputs:
+      path: { required: true }
+      fieldsJson: { required: true }
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start fs_patch.yml
+      - env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          P: ${{ inputs.path }}
+          FJ: ${{ inputs.fieldsJson }}
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || { echo "no token"; exit 1; }
+          BODY=$(printf '%s' "$FJ" | jq -c '{fields: (with_entries(.value = (if (.value|type)=="boolean" then {booleanValue:.value} elif (.value|type)=="number" then {integerValue:(.value|tostring)} elif (.value|type)=="string" then {stringValue:.value} else {nullValue:null} end)))}')
+          echo "fields: $(printf '%s' "$FJ" | jq -r 'keys|join(",")')"
+          MASK=$(printf '%s' "$FJ" | jq -r 'keys[]' | sed 's/^/updateMask.fieldPaths=/' | paste -sd'&' -)
+          code=$(curl -sS -o /tmp/o.json -w '%{http_code}' -X PATCH -H "Authorization: Bearer $_PJS_TOK" -H "Content-Type: application/json" \
+            "https://firestore.googleapis.com/v1/projects/$PJS_PROJECT/databases/(default)/documents/$P?$MASK" -d "$BODY")
+          echo "patch -> $code"
+          head -c 240 /tmp/o.json; echo
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail fs_patch.yml

@@ -1,0 +1,82 @@
+name: publish-ext
+run-name: publish-ext ${{ inputs.id }} (move to external storage, then clean GitHub)
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: video id (from the v-<id> release, already encrypted)
+        required: true
+      title_id:
+        description: Firestore title doc id (defaults to the video id)
+        required: false
+      doc_path:
+        description: full Firestore doc path to patch instead of titles/<title_id> (series episode, e.g. titles/<titleId>/episodes/s01e003); writes only quality + play/dl links
+        required: false
+      name:
+        description: title name to write into the app (optional)
+        required: false
+      dry_run:
+        description: verify only - no Firestore writes, no GitHub deletion
+        type: boolean
+        default: true
+      min_copies:
+        description: verified external copies required before any deletion (1 = Telegram only, set by the user on 2026-12-02)
+        default: "1"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: publish-ext-${{ inputs.id }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ID: ${{ inputs.id }}
+      TITLE_ID: ${{ inputs.title_id }}
+      DOC_PATH: ${{ inputs.doc_path }}
+      DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+      MIN_COPIES: ${{ inputs.min_copies }}
+      REPO: ${{ github.repository }}
+      NAME: ${{ inputs.name }}
+      MIRROR_REPOS: ${{ secrets.MIRROR_REPOS }}
+      EXT_TARGETS: ${{ secrets.EXT_TARGETS }}
+      # gitlab answers 401 to a client with no token: it was the app's first source for every quality,
+      # so every play paid a failed request before falling through. Retired without rewriting the secret.
+      EXT_DROP: gitlab,mediafire
+      # telegram is not in the EXT_TARGETS secret: the two bots and the chat are appended here
+      EXT_EXTRA: telegram|telegram|${{ secrets.TG_BOT_TOKEN }},${{ secrets.TG_BOT_TOKEN_2 }}|${{ secrets.TG_CHAT_ID }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      TMDB_KEY: ${{ secrets.TMDB_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start publish_ext.yml
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: install huggingface_hub (only when an hf target is configured)
+        run: |
+          if printf '%s\n%s\n' "$EXT_TARGETS" "$EXT_EXTRA" | grep -q '^hf|'; then python3 -m pip install --quiet huggingface_hub; else echo "no hf target: skipped"; fi
+      - name: publish to external storage, verify, register, then clean GitHub
+        shell: bash
+        run: bash tools/publish_ext.sh
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail publish_ext.yml
+      - name: wake ext-watch (starts any publish deferred by the concurrency cap)
+        if: always()
+        run: gh workflow run ext_watch.yml -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true

@@ -1,0 +1,38 @@
+name: fleet cancel
+run-name: fleet cancel ${{ inputs.pattern }}
+on:
+  workflow_dispatch:
+    inputs:
+      pattern:
+        description: "regex on run title (v-<tag>)"
+        required: true
+permissions:
+  contents: read
+jobs:
+  c:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      PAT: ${{ inputs.pattern }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: cancel
+        run: |
+          node tools/gh_fleet.mjs > /tmp/f.txt 2>/dev/null || true
+          while IFS='|' read -r fr ft; do
+            [ -n "$ft" ] || continue
+            echo "::add-mask::$ft"
+            n=0
+            for st in queued in_progress; do
+              for pg in 1 2 3; do
+                ids=$(curl -s -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/runs?per_page=100&status=$st&page=$pg" | jq -r --arg re "$PAT" '.workflow_runs[]?|select(.display_title|test($re))|.id')
+                for id in $ids; do
+                  c=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/runs/$id/cancel")
+                  [ "$c" = 202 ] && n=$((n+1))
+                done
+              done
+            done
+            echo "repo=$fr cancelled=$n"
+          done < /tmp/f.txt

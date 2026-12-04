@@ -1,0 +1,132 @@
+name: encode-seg
+run-name: encode-seg ${{ inputs.tag || inputs.id }} ${{ inputs.idx }}
+# One time slice of a film, encoded in parallel with the other slices (fetch.yml dispatches these and collects the
+# slices from the temporary release part-<id>, then deletes it). Link is resolved from the sealed queue, never an input.
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: video id, required: true }
+      tag: { description: "opaque tag (hash of the id) - what shows in the run title", required: false }
+      idx: { description: slice index, required: true }
+      start: { description: slice start seconds, required: true }
+      len: { description: slice length seconds (0 = to the end), required: true }
+      qualities: { description: "space separated qualities, e.g. 144 240 360 480 720 1080", required: true }
+      bitrate1080: { description: fitted 1080 bitrate for this film (bps), required: false }
+      url: { description: direct link (empty when job_id given), required: false }
+      job_id: { description: pqueue job id, required: false }
+      item_id: { description: item id in the job, required: false }
+      sources: { description: extra mirror URLs one per line, required: false }
+      referer: { description: Referer header, required: false }
+permissions:
+  contents: write
+concurrency:
+  group: encode-seg-${{ inputs.id }}-${{ inputs.idx }}
+  cancel-in-progress: false
+jobs:
+  seg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      URL: ${{ inputs.url }}
+      VID: ${{ inputs.id }}
+      IDX: ${{ inputs.idx }}
+      START: ${{ inputs.start }}
+      LEN: ${{ inputs.len }}
+      QUALS: ${{ inputs.qualities }}
+      BR1080: ${{ inputs.bitrate1080 }}
+      JOB_ID: ${{ inputs.job_id }}
+      ITEM_ID: ${{ inputs.item_id }}
+      SOURCES: ${{ inputs.sources }}
+      REFERER: ${{ inputs.referer }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start encode_seg.yml
+      - name: encode slice
+        shell: bash
+        run: |
+          set -euo pipefail
+          _mask() { while IFS= read -r _m; do [ -n "$_m" ] || continue; echo "::add-mask::$_m"; _h="$(printf '%s' "$_m" | sed -E 's#^[a-z]+://([^/:?]+).*#\1#')"; [ "$_h" != "$_m" ] && echo "::add-mask::$_h"; done; }
+          { printf '%s\n' "${URL:-}"; printf '%s\n' "${SOURCES:-}"; printf '%s\n' "${REFERER:-}"; } | _mask
+          printf '%s' "$VID" | grep -Eq '^[a-z0-9]+$' || { echo "bad id"; exit 1; }
+          printf '%s %s %s' "$IDX" "$START" "$LEN" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+$' || { echo "bad numbers"; exit 1; }
+          printf '%s' "$QUALS" | grep -Eq '^[0-9 ]+$' || { echo "bad qualities"; exit 1; }
+          if [ -z "$URL" ] && [ -n "$JOB_ID" ]; then
+            QL="$(node tools/queue_link.mjs "$JOB_ID" "${ITEM_ID:-$VID}")" || { echo "cannot read link"; exit 1; }
+            URL="$(printf '%s\n' "$QL" | sed -n 1p)"
+          fi
+          [ -n "$URL" ] || { echo "no url"; exit 1; }
+          printf '%s\n' "$URL" | _mask
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq ffmpeg aria2 >/dev/null
+          mkdir -p work; SRC=work/src.bin
+          . tools/dl.sh
+          # أكوام بيبعت صفحة والرابط المباشر جواها بيخلص بعد دقايق: كل runner بيجيب رابطه الطازج
+          # بنفسه وبيتأكد إن اللي نزل فيديو فعلاً قبل ما يشفّر. لو الصفحة رجّعت HTML بنعيد فوراً.
+          got=0
+          for attempt in 1 2 3; do
+            if dl_get_video "$SRC" "${REFERER:-}" "$URL" ${SOURCES:+"$SOURCES"}; then got=1; break; fi
+            echo "attempt $attempt: no playable video (HTML page instead of a file?), retrying with a fresh link"
+            sleep 5
+          done
+          [ "$got" = 1 ] || { echo "download failed: the source did not give a playable video file"; exit 1; }
+          H="$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$SRC" | head -n1 | tr -d '\r')"
+          W="$(ffprobe -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$SRC" | head -n1 | tr -d '\r')"
+          sf() {
+            local q="$1" w=0
+            case "$q" in 144) w=256 ;; 240) w=426 ;; 360) w=640 ;; 480) w=854 ;; 720) w=1280 ;; 1080) w=1920 ;; esac
+            if [ "$w" -gt 0 ] && [ "$W" -ge "$H" ]; then
+              if [ "$W" -le "$w" ]; then echo "scale=-2:-2"; else echo "scale=$w:-2"; fi
+            else
+              if [ "$H" -le "$q" ]; then echo "scale=-2:-2"; else echo "scale=-2:$q"; fi
+            fi
+          }
+          NS=$(echo $QUALS | wc -w)
+          FC="[0:v:0]split=$NS"; i=0; for q in $QUALS; do FC="$FC[s$i]"; i=$((i+1)); done
+          i=0; ARGS=()
+          for q in $QUALS; do
+            FC="$FC;[s$i]$(sf "$q")[v$i]"
+            if [ "$q" = 1080 ] && [ -n "$BR1080" ]; then RC=(-b:v "$BR1080" -maxrate "$BR1080" -bufsize "$((BR1080*2))"); else RC=(-crf 23); fi
+            ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset veryfast "${RC[@]}" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/seg-$q-$IDX.mp4")
+            i=$((i+1))
+          done
+          TIME=(-ss "$START"); [ "$LEN" -gt 0 ] && TIME+=(-t "$LEN")
+          echo "T_SEG_START $(date -u +%H:%M:%S) idx=$IDX start=$START len=$LEN q=$QUALS"
+          ffmpeg -nostdin -loglevel error -y "${TIME[@]}" -i "$SRC" -filter_complex "$FC" "${ARGS[@]}"
+          echo "T_SEG_DONE $(date -u +%H:%M:%S)"
+          rm -f "$SRC"
+          TAG="part-$VID"
+          # الرفع لـGitHub بيفشل أحياناً بـi/o timeout على api.github.com (مش غلط في الشريحة نفسها)،
+          # فبنعيد المحاولة قبل ما نعتبر الشريحة فاشلة. --clobber يخلي الإعادة آمنة.
+          up() {
+            local f="$1" t=1
+            while [ "$t" -le 5 ]; do
+              gh release upload "$TAG" "$f" --clobber && return 0
+              echo "upload $f failed (try $t/5), retrying"
+              sleep $(( t * 5 )); t=$(( t + 1 ))
+            done
+            return 1
+          }
+          ups=()
+          for q in $QUALS; do up "work/seg-$q-$IDX.mp4" & ups+=($!); done
+          upok=1; for u in "${ups[@]}"; do wait "$u" || upok=0; done
+          [ "$upok" = 1 ] || { echo "segment upload failed after 5 tries"; exit 1; }
+          printf 'ok\n' > "work/done-$IDX.txt"
+          up "work/done-$IDX.txt" || { echo "done marker upload failed after 5 tries"; exit 1; }
+          echo uploaded
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail encode_seg.yml

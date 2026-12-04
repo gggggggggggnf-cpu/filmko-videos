@@ -1,0 +1,116 @@
+name: seg watch
+run-name: seg watch
+# One cheap run follows every detached fetch (release det-<id>): re-dispatches lost slices, and once all slices are
+# done re-runs fetch (resume path) to merge, encrypt and publish. Replaces one idle runner per film with one in total.
+on:
+  workflow_dispatch:
+    inputs:
+      once:
+        description: "1 = one pass then exit (debug)"
+        required: false
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: seg-watch
+  cancel-in-progress: false
+jobs:
+  w:
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ONCE: ${{ inputs.once }}
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: watch
+        run: |
+          set +e
+          set -u
+          MAIN="$GITHUB_REPOSITORY"
+          R=("$MAIN"); T=("$GH_TOKEN")
+          while IFS='|' read -r fr ft; do
+            [ -n "$ft" ] || continue
+            echo "::add-mask::$ft"
+            [ "${fr,,}" = "${MAIN,,}" ] && continue
+            c="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/workflows/encode_seg.yml")"
+            [ "$c" = 200 ] && { R+=("$fr"); T+=("$ft"); }
+          done < <(for try in 1 2 3; do o="$(node tools/gh_fleet.mjs 2>/dev/null || true)"; [ -n "$o" ] && { printf '%s\n' "$o"; break; }; sleep 3; done)
+          echo "accounts: ${#R[@]}"
+          ghx() { local i="$1"; shift; GH_TOKEN="${T[$i]}" gh "$@"; }
+          declare -A TRY LASTD RES
+          idle=0; end=$(( $(date +%s) + 3300 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            DETS="$(gh release list -L 100 --json tagName,createdAt -q '.[]|select(.tagName|startswith("det-"))|"\(.tagName) \(.createdAt|fromdateiso8601)"' 2>/dev/null || true)"
+            if [ -z "$DETS" ]; then idle=$((idle+1)); [ "$idle" -ge 3 ] && break; sleep 20; continue; fi
+            idle=0; now=$(date +%s); echo "$(date -u +%H:%M:%S) watching: $(printf '%s\n' "$DETS" | wc -l) detached film(s)"
+            while read -r dtag dts; do
+              [ -n "$dtag" ] || continue
+              vid="${dtag#det-}"; TAG="v-$vid"
+              if gh release view "$TAG" >/dev/null 2>&1; then echo "$TAG already published: dropping $dtag"; gh release delete "$dtag" --cleanup-tag -y >/dev/null 2>&1 || true; continue; fi
+              if [ $(( now - dts )) -gt 14400 ]; then echo "$dtag older than 4h: dropping"; gh release delete "$dtag" --cleanup-tag -y >/dev/null 2>&1 || true; continue; fi
+              gh release download "$dtag" -R "$MAIN" -p det.json -O "/tmp/d-$vid.json" --clobber 2>/tmp/dl.err || { echo "$dtag: det.json download failed: $(head -c 200 /tmp/dl.err) | api: $(gh api "repos/$MAIN/releases/tags/$dtag" 2>&1 | head -c 200) | whoami: $(gh api repos/$MAIN/releases?per_page=100 -q '[.[]|select(.tag_name==\"'"$dtag"'\")|.draft]|@csv' 2>&1 | head -c 80)"; continue; }
+              nseg="$(jq -r .nseg "/tmp/d-$vid.json")"; sl="$(jq -r .sl "/tmp/d-$vid.json")"
+              segq="$(jq -r .segq "/tmp/d-$vid.json")"; sbr="$(jq -r .sbr "/tmp/d-$vid.json")"
+              job="$(jq -r .job_id "/tmp/d-$vid.json")"; item="$(jq -r .item_id "/tmp/d-$vid.json")"
+              doc="$(jq -r .doc_path "/tmp/d-$vid.json")"; prio="$(jq -r .prio "/tmp/d-$vid.json")"
+              pj="$(jq -r .p "/tmp/d-$vid.json")"; url=""; srcs=""; ref=""
+              if [ -n "$pj" ] && [ "$pj" != null ]; then
+                pl="$(printf '%s' "$pj" | openssl enc -d -aes-256-cbc -pbkdf2 -pass env:SEAL_KEY -base64 -A 2>/dev/null || true)"
+                url="$(printf '%s' "$pl" | jq -r '.u // ""' 2>/dev/null)"; srcs="$(printf '%s' "$pl" | jq -r '.s // ""' 2>/dev/null)"; ref="$(printf '%s' "$pl" | jq -r '.r // ""' 2>/dev/null)"
+                { printf '%s\n' "$url"; printf '%s\n' "$srcs"; printf '%s\n' "$ref"; } | while IFS= read -r m; do [ -n "$m" ] && echo "::add-mask::$m"; done
+              fi
+              nacc="$(jq -r '.nacc // 1' "/tmp/d-$vid.json")"
+              if [ "${#R[@]}" -lt "$nacc" ] && [ $(( now - dts )) -lt 1800 ]; then echo "$TAG: only ${#R[@]} of $nacc accounts reachable, skipping this pass (no re-dispatch on partial data)"; continue; fi
+              have="$(for i in "${!R[@]}"; do ghx "$i" release view "part-$vid" -R "${R[$i]}" --json assets -q '.assets[].name' 2>/dev/null; done | sort -u)"
+              nd="$(printf '%s\n' "$have" | grep -cE '^done-[0-9]+\.txt$' || true)"; case "$nd" in ''|*[!0-9]*) nd=0 ;; esac
+              echo "chk $TAG accounts=${#R[@]} have_lines=$(printf '%s\n' "$have" | grep -c .) nd=$nd nseg=$nseg"
+              if [ "$nd" -ge "$nseg" ]; then
+                act="$(gh run list -w fetch.yml -L 50 --json displayTitle,status -q '[.[]|select(.displayTitle=="fetch '"$vid"'" and .status!="completed")]|length' 2>/dev/null || echo 0)"
+                if [ "${act:-0}" = 0 ] && [ $(( now - ${LASTD[$vid]:-0} )) -gt 300 ]; then
+                  fa=(-f id="$vid"); [ -n "$job" ] && fa+=(-f job_id="$job"); [ -n "$item" ] && fa+=(-f item_id="$item"); [ -n "$doc" ] && fa+=(-f doc_path="$doc"); [ -n "$prio" ] && fa+=(-f prio="$prio"); [ -n "$url" ] && fa+=(-f url="$url"); [ -n "$srcs" ] && fa+=(-f sources="$srcs"); [ -n "$ref" ] && fa+=(-f referer="$ref")
+                  if gh workflow run fetch.yml "${fa[@]}" >/dev/null 2>&1; then LASTD[$vid]=$now; echo "T_RESUME_DISPATCH $(date -u +%H:%M:%S) $TAG all $nseg slices done"; fi
+                fi
+                continue
+              fi
+              # failover for slices that have no live run (or a hung one)
+              RUNS=""
+              for i in "${!R[@]}"; do
+                RUNS+="$(ghx "$i" run list -R "${R[$i]}" -w encode_seg.yml -L 100 --json databaseId,displayTitle,status,createdAt,startedAt -q '.[]|select(.displayTitle|test("encode-seg '"$TAG"' "))|"\(.displayTitle|split(" ")|last) \(.status) \((if ((.startedAt//"")=="") then .createdAt else .startedAt end)|fromdateiso8601) \(.databaseId) '"$i"'"' 2>/dev/null || true)"$'\n'
+              done
+              for ((si=0; si<nseg; si++)); do
+                printf '%s\n' "$have" | grep -qx "done-$si.txt" && continue
+                [ "${TRY[$vid-$si]:-0}" -ge 4 ] && continue
+                live="$(printf '%s\n' "$RUNS" | awk -v k="$si" 'NF && $1==k && $2 ~ /^(in_progress|queued|pending|requested|waiting)$/' )"
+                if [ -n "$live" ]; then
+                  hung="$(printf '%s\n' "$live" | awk -v now="$now" '$2=="in_progress" && (now-$3)>900 {print $4" "$5}')"
+                  [ -n "$hung" ] || continue
+                  while read -r rid ri; do [ -n "$rid" ] && ghx "$ri" run cancel "$rid" -R "${R[$ri]}" >/dev/null 2>&1 || true; done <<< "$hung"
+                  echo "slice $si of $TAG: cancelled hung run"; sleep 5
+                else
+                  [ $(( now - dts )) -lt 180 ] && continue
+                  [ $(( now - ${LASTD[$vid-$si]:-0} )) -lt 90 ] && continue
+                fi
+                # least-loaded account
+                best=0; bl=999999
+                for i in "${!R[@]}"; do
+                  [ "$i" = 0 ] && [ "${#R[@]}" -ge 3 ] && continue
+                  n="$(ghx "$i" run list -R "${R[$i]}" -w encode_seg.yml -L 100 --json status -q '[.[]|select(.status!="completed")]|length' 2>/dev/null || echo 0)"; case "$n" in ''|*[!0-9]*) n=0 ;; esac
+                  [ "$n" -lt "$bl" ] && { bl=$n; best=$i; }
+                done
+                len="$sl"; [ "$si" -eq $((nseg-1)) ] && len=0
+                sa=(-f id="$vid" -f tag="$TAG" -f idx="$si" -f start="$((si*sl))" -f len="$len" -f qualities="$segq" -f bitrate1080="$sbr")
+                if [ -n "$url" ]; then sa+=(-f url="$url"); elif [ -n "$job" ]; then sa+=(-f job_id="$job" -f item_id="${item:-$vid}"); fi
+                [ -n "$srcs" ] && sa+=(-f sources="$srcs"); [ -n "$ref" ] && sa+=(-f referer="$ref")
+                TRY[$vid-$si]=$(( ${TRY[$vid-$si]:-0} + 1 )); LASTD[$vid-$si]=$now
+                if ghx "$best" workflow run encode_seg.yml -R "${R[$best]}" "${sa[@]}" >/dev/null 2>&1; then echo "slice $si of $TAG re-dispatched on #$best (try ${TRY[$vid-$si]})"; fi
+              done
+              echo "$TAG: $nd/$nseg slices done"
+            done <<< "$DETS"
+            [ "${ONCE:-}" = 1 ] && break
+            sleep 45
+          done
+          # more detached films may remain: chain a fresh watcher (cron is the backup)
+          if [ -n "$(gh release list -L 100 --json tagName -q '.[]|select(.tagName|startswith("det-"))|.tagName' 2>/dev/null)" ]; then gh workflow run seg_watch.yml >/dev/null 2>&1 || true; fi

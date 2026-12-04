@@ -1,0 +1,54 @@
+name: guard standby
+run-name: guard standby
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: pretend the primary is gone (proof run)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: guard-standby
+  cancel-in-progress: false
+jobs:
+  standby:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SELF: ${{ github.repository }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: primary alive? else take over the guard
+        run: |
+          set -u
+          PRIMARY=$(cat tools/primary_repo.txt 2>/dev/null || true)
+          [ -n "$PRIMARY" ] || { echo "no primary recorded"; exit 0; }
+          fresh() { # repo workflow max_minutes -> 0 when its newest run started recently
+            local t; t=$(gh api "repos/$1/actions/workflows/$2/runs?per_page=1" --jq '.workflow_runs[0].created_at // empty' 2>/dev/null) || return 1
+            [ -n "$t" ] || return 1
+            [ $(( $(date +%s) - $(date -d "$t" +%s) )) -lt $(( $3 * 60 )) ]
+          }
+          if [ "${FORCE:-false}" != true ] && fresh "$PRIMARY" name_watch.yml 90; then echo "primary $PRIMARY alive, standing by"; exit 0; fi
+          echo "primary $PRIMARY not answering${FORCE:+ (forced proof)}"
+          # election: the first listed copy whose standby is running does the work, the rest stay quiet
+          for r in $(cat tools/fleet_repos.txt 2>/dev/null); do
+            [ "$r" = "$SELF" ] && break
+            if fresh "$r" standby.yml 15; then echo "$r is ahead of me, standing by"; exit 0; fi
+          done
+          echo "this copy ($SELF) runs the guard now"
+          M=$(date -u +%M); H=$(date -u +%H); M=$((10#$M)); H=$((10#$H))
+          run() { gh workflow run "$1" -R "$SELF" && echo "dispatched $1"; }
+          run name_watch.yml
+          [ $((M % 15)) -lt 5 ] && run ext_watch.yml
+          [ $((M % 30)) -lt 5 ] && run canary.yml
+          [ $M -lt 5 ] && run fleet_check.yml
+          [ $M -lt 5 ] && [ $((H % 6)) -eq 0 ] && run warm_heads.yml
+          [ $M -lt 5 ] && [ $((H % 2)) -eq 1 ] && run akwam.yml
+          exit 0

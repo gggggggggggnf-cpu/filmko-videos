@@ -1,0 +1,21 @@
+name: poster plain
+run-name: poster plain ${{ inputs.id || 'all' }}
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: "title id (empty = all published)", required: false, default: "" }
+permissions:
+  contents: read
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      SEAL_KEY: ${{ secrets.SEAL_KEY }}
+      TID: ${{ inputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: node tools/poster_plain.mjs $TID

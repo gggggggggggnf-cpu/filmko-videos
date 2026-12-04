@@ -1,0 +1,46 @@
+name: inspect
+on:
+  workflow_dispatch:
+    inputs:
+      paths:
+        description: "firestore document paths, one per line (collection/doc)"
+        required: true
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      PATHS: ${{ inputs.paths }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start inspect.yml
+      - name: read
+        run: |
+          set -u
+          . tools/pjstatus.sh
+          _pjs_token || { echo "no token"; exit 1; }
+          printf '%s\n' "$PATHS" | while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            echo "===== $p"
+            curl -sS -H "Authorization: Bearer $_PJS_TOK" \
+              "https://firestore.googleapis.com/v1/projects/$PJS_PROJECT/databases/(default)/documents/$p" \
+              | jq -c '(.fields // .documents // .error.message)' 2>/dev/null | head -c 6000
+            echo
+          done
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail inspect.yml
